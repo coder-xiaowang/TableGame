@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const readline = require('node:readline');
+const {isIP} = require('node:net');
 const {createGunzip} = require('node:zlib');
 const {DatabaseSync} = require('node:sqlite');
 const games = require('../shared/server/analytics-games.cjs');
@@ -9,6 +10,19 @@ const mainPages = {root: 'home', index: 'lobby', tools: 'tools', puzzle: 'puzzle
 
 function beijingDay(ms) {
   return new Date(ms + 8 * 3600_000).toISOString().slice(0, 10);
+}
+
+function normalizeIp(value) {
+  if (typeof value !== 'string' || value.includes('%')) return null;
+  if (isIP(value) === 4) return value;
+  if (isIP(value) !== 6) return null;
+  const ip = new URL('http://['+value+']/').hostname.slice(1,-1);
+  const mapped = /^::ffff:([0-9a-f]+):([0-9a-f]+)$/.exec(ip);
+  if (!mapped) return ip;
+  return mapped.slice(1).flatMap(pair=>{
+    const n = parseInt(pair,16);
+    return [n >> 8, n & 255];
+  }).join('.');
 }
 
 async function importVisits(file, logs) {
@@ -21,13 +35,14 @@ async function importVisits(file, logs) {
     db.exec(`PRAGMA busy_timeout=5000; BEGIN IMMEDIATE;
       CREATE TABLE IF NOT EXISTS visits (id TEXT PRIMARY KEY, day TEXT NOT NULL, page TEXT NOT NULL, audience TEXT);
       CREATE INDEX IF NOT EXISTS visits_day_page ON visits(day,page);`);
-    if (!db.prepare("SELECT 1 FROM pragma_table_info('visits') WHERE name='audience'").get()) {
-      db.exec('ALTER TABLE visits ADD COLUMN audience TEXT');
+    const columns = new Set(db.prepare("PRAGMA table_info(visits)").all().map(row=>row.name));
+    for (const [name,type] of [['audience','TEXT'],['at_ms','INTEGER'],['ip','TEXT']]) {
+      if (!columns.has(name)) db.exec(`ALTER TABLE visits ADD COLUMN ${name} ${type}`);
     }
     db.exec('COMMIT');
-    const insert = db.prepare('INSERT OR IGNORE INTO visits (id,day,page,audience) VALUES (?,?,?,?)');
-    // An older importer may already have processed newly classified log lines.
-    const backfill = db.prepare('UPDATE visits SET audience=? WHERE id=? AND audience IS NULL');
+    const insert = db.prepare('INSERT OR IGNORE INTO visits (id,day,page,audience,at_ms,ip) VALUES (?,?,?,?,?,?)');
+    const backfill = db.prepare(`UPDATE visits SET audience=coalesce(audience,:audience),at_ms=coalesce(at_ms,:ms),ip=coalesce(ip,:ip)
+      WHERE id=:id AND (at_ms IS NULL OR (audience IS NULL AND :audience IS NOT NULL) OR (ip IS NULL AND :ip IS NOT NULL))`);
     for (const log of logs) {
       const source = fs.createReadStream(log);
       const input = log.endsWith('.gz') ? source.pipe(createGunzip()) : source;
@@ -47,9 +62,10 @@ async function importVisits(file, logs) {
           if (!page) continue;
           const audience = row.audience ?? null;
           if (audience !== null && audience !== 'external' && audience !== 'developer') { malformed++; continue; }
-          const result = insert.run(row.id, beijingDay(ms), page, audience);
+          const ip = normalizeIp(row.ip);
+          const result = insert.run(row.id, beijingDay(ms), page, audience, ms, ip);
           added += result.changes;
-          if (!result.changes && audience !== null) backfill.run(audience, row.id);
+          if (!result.changes) backfill.run({audience,ms,ip,id:row.id});
           if (++batch === 2000) { db.exec('COMMIT; BEGIN'); batch = 0; }
         }
         db.exec('COMMIT');

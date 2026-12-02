@@ -40,12 +40,15 @@ test('visit reports preserve old counts and classify new requests once across si
   const file = path.join(dir, 'visits.db');
   const log = path.join(dir, 'visits.log');
   const now = Date.parse('2026-11-28T12:00:00+08:00');
+  const env = Object.fromEntries(games.map(g=>[g.directory.toUpperCase()+'_DB_PATH',path.join(dir,g.id)]));
   const id = n => String(n).padStart(32,'0');
   const legacy = new DatabaseSync(file);
   legacy.exec('CREATE TABLE visits (id TEXT PRIMARY KEY, day TEXT NOT NULL, page TEXT NOT NULL)');
   for (const n of [1,2]) legacy.prepare("INSERT INTO visits VALUES (?, '2026-11-28','yacht')").run(id(n));
   legacy.close();
-  assert.equal(collect(file, now, {}).periods[0].visits.unknown, 2);
+  const legacyWeek = collect(file,now,env,null).periods[0];
+  assert.equal(legacyWeek.visits.unknown,2);
+  assert.equal(legacyWeek.timed.total,0);
   function entry(n, host, audience, day='28') {
     return JSON.stringify({id:id(n), host, audience, entry:'root', at:`2026-11-${day}T10:00:00+08:00`});
   }
@@ -55,14 +58,63 @@ test('visit reports preserve old counts and classify new requests once across si
   fs.writeFileSync(log, lines);
   fs.writeFileSync(log+'.gz', gzipSync(lines));
   assert.deepEqual(await importVisits(file,[log,log+'.gz']), {added:3,malformed:0});
-  const data = collect(file, now, {});
+  const data = collect(file,now,env,null);
   const [week,month] = data.periods;
   assert.deepEqual(week.visits, {total:4,external:2,developer:1,unknown:1});
   assert.deepEqual(data.daily.at(-1).visits,week.visits);
+  assert.equal(week.timed.total,4);
+  assert.equal(week.hours[10].visits.external,2);
+  assert.equal(week.withIp,0);
   assert.deepEqual(month.visits, {total:5,external:3,developer:1,unknown:1});
   assert.deepEqual(week.pages.home, {total:1,external:1,developer:0,unknown:0});
   assert.deepEqual(week.games.find(g=>g.id==='yacht').visits, {total:3,external:1,developer:1,unknown:1});
   assert.match(render(data), /快艇骰子<\/th><td>3<\/td><td>1<\/td><td>1<\/td><td>1<\/td>/);
+});
+
+test('hourly traffic, external geography and full IP details share the same Beijing periods', async t => {
+  const dir = temporary(t);
+  const file = path.join(dir,'visits.sqlite');
+  const log = path.join(dir,'access');
+  const env = Object.fromEntries(games.map(g=>[g.directory.toUpperCase()+'_DB_PATH',path.join(dir,g.id)]));
+  const rows = [
+    ['2026-11-30T16:00:00Z','external','192.0.2.1','zillionx.xyz'],
+    ['2026-12-01T15:59:59Z','developer','::ffff:192.0.2.1','uno.zillionx.xyz'],
+    ['2026-12-01T16:00:00Z','external','2001:0db8::1','uno.zillionx.xyz'],
+    ['2026-12-01T16:01:00Z','external','invalid','zillionx.xyz'],
+    ['2026-11-06T20:00:00Z','external','2001:db8::1','zillionx.xyz'],
+    ['2026-12-01T16:02:00Z',null,'192.0.2.1','zillionx.xyz']
+  ].map(([at,audience,ip,host],i)=>({id:String(i).padStart(32,'0'),entry:'root',host,at,audience,ip}));
+  fs.writeFileSync(log,JSON.stringify({...rows[0],ip:undefined}));
+  await importVisits(file,[log]);
+  fs.writeFileSync(log+'.gz',gzipSync(rows.map(r=>JSON.stringify(r)).join('\n')));
+  assert.deepEqual(await importVisits(file,[log+'.gz',log+'.gz']),{added:5,malformed:0});
+  const now = Date.parse('2026-12-02T10:00:00+08:00');
+  const seen = [];
+  const geo = {get(ip) {
+    seen.push(ip);
+    if (ip==='192.0.2.1') return {country:{iso_code:'CN',names:{'zh-CN':'中国'}},subdivisions:[{names:{'zh-CN':'测试省'}}]};
+    return {country:{iso_code:'GB',names:{en:'GB <sample>'}}};
+  }};
+  const data = collect(file,now,env,geo);
+  const [week,month] = data.periods;
+  assert.equal(seen.length,2);
+  assert.equal(week.withIp,4);
+  assert.equal(week.hours[0].visits.external,3);
+  assert.equal(week.hours[23].visits.developer,1);
+  assert.equal(month.hours[4].visits.external,1);
+  assert.deepEqual(Object.fromEntries(week.regions),{'中国 · 测试省':1,'GB <sample>':1,'未知地域':1});
+  assert.equal(month.regions.get('GB <sample>'),2);
+  const source = week.ips.get('192.0.2.1');
+  assert.deepEqual(source.visits,{total:3,external:1,developer:1,unknown:1});
+  assert.deepEqual([...source.pages].sort(),['UNO','首页']);
+  assert.equal(source.latest,Date.parse(rows.at(-1).at));
+  const html = render(data);
+  assert.match(html,/GB &lt;sample&gt;/);
+  assert.match(html,/2 个来源 IP，覆盖 4 \/ 5/);
+  assert.match(html,/192\.0\.2\.1/);
+  const unavailable = collect(file,now,env,null);
+  assert.equal(unavailable.periods[0].regions.get('未知地域'),3);
+  assert.match(render(unavailable),/地域库未接入/);
 });
 
 for (const [folder,game] of [['game3','yacht'],['game13','cabo']]) {
@@ -163,6 +215,8 @@ test('cohorts distinguish replay, intermediate rounds, old snapshots and reused 
     });
   }
   assert.deepEqual(report.daily.slice(-2).map(d=>d.starts),[6,6]);
+  assert.equal(report.periods[0].hours[23].starts,6);
+  assert.equal(report.periods[0].hours[0].starts,6);
   assert.equal(report.hasVisits,false);
   assert.match(render(report),/对局数据 6\/21 款/);
 });
